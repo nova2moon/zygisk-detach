@@ -1,10 +1,12 @@
 #include "module.hpp"
 
 #include <android/log.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -56,6 +58,7 @@ static inline void detach(PParcel* pparcel, uint32_t code) {
     }
 }
 
+#if defined(__LP64__)
 int (*transact_orig)(void*, int32_t, uint32_t, void*, void*, uint32_t);
 
 int transact_hook(void* self, int32_t handle, uint32_t code, void* pdata, void* preply, uint32_t flags) {
@@ -63,6 +66,20 @@ int transact_hook(void* self, int32_t handle, uint32_t code, void* pdata, void* 
     detach(parcel, code);
     return transact_orig(self, handle, code, pdata, preply, flags);
 }
+#else
+int (*transact_orig)(void*, uint32_t, void*, void*, uint32_t);
+
+int transact_hook(void* self, uint32_t code, void* pdata, void* preply, uint32_t flags) {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOGD("transact_hook ACTIVE! code=%u", code);
+    }
+    auto parcel = (PParcel*)pdata;
+    detach(parcel, code);
+    return transact_orig(self, code, pdata, preply, flags);
+}
+#endif
 
 static size_t read_companion(int fd) {
     off_t size;
@@ -105,6 +122,7 @@ static bool runPostSpecialize(const char* process, zygisk::Api* api, JNIEnv* env
                                                              TRSCTN("getApplicationEnabledSetting"));
     if (getApplicationEnabledSetting_code == 0) return false;
 
+#if defined(__LP64__)
     ino_t inode;
     dev_t dev;
     if (!getMapping("libbinder.so", &inode, &dev)) {
@@ -118,6 +136,30 @@ static bool runPostSpecialize(const char* process, zygisk::Api* api, JNIEnv* env
         LOGD("ERROR: pltHookCommit");
         return false;
     }
+#else
+    void* handle = dlopen("libbinder.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!handle) return false;
+    void* target = dlsym(handle, "_ZN7android8BpBinder8transactEjRKNS_6ParcelEPS1_j");
+    void** vtable = (void**)dlsym(handle, "_ZTVN7android8BpBinderE");
+    if (!target || !vtable) {
+        LOGD("ERROR: Could not resolve BpBinder symbols");
+        return false;
+    }
+    for (int i = 2; i < 16; i++) {
+        if (vtable[i] == target) {
+            uintptr_t page = (uintptr_t)&vtable[i] & ~(PAGE_SIZE - 1);
+            mprotect((void*)page, PAGE_SIZE, PROT_READ | PROT_WRITE);
+            transact_orig = (decltype(transact_orig))vtable[i];
+            vtable[i] = (void*)&transact_hook;
+            mprotect((void*)page, PAGE_SIZE, PROT_READ);
+            break;
+        }
+    }
+    if (!transact_orig) {
+        LOGD("ERROR: BpBinder::transact not found in vtable");
+        return false;
+    }
+#endif
 
     LOGD("Loaded %s", process);
     return true;
